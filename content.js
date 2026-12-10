@@ -125,61 +125,192 @@
     syncFromPage();
   });
 
-  function getOriginalTokens() {
+  function isElementVisible(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    let curr = el;
+    while (curr && curr !== document.body && curr !== document.documentElement) {
+      if (parseFloat(window.getComputedStyle(curr).opacity) === 0) return false;
+      curr = curr.parentElement;
+    }
+    return true;
+  }
+
+  function getOriginalTokens(onlyVisible = true) {
     const tokens = [];
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (host.contains(node) || fabBtn.contains(node)) return NodeFilter.FILTER_REJECT;
-        const parentTag = node.parentElement?.tagName;
-        if (parentTag === 'SCRIPT' || parentTag === 'STYLE') return NodeFilter.FILTER_REJECT;
+        const el = node.parentElement;
+        if (!el) return NodeFilter.FILTER_REJECT;
+        const tag = el.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') {
+          return NodeFilter.FILTER_REJECT;
+        }
         const text = node.nodeValue?.trim();
-        return text ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+        if (!text) return NodeFilter.FILTER_REJECT;
+        if (onlyVisible && !isElementVisible(el)) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
       }
     });
     let current;
     while ((current = walker.nextNode())) {
-      tokens.push(current.nodeValue.trim());
+      const el = current.parentElement;
+      const fontSize = el ? (parseFloat(window.getComputedStyle(el).fontSize) || 0) : 0;
+      tokens.push({ text: current.nodeValue.trim(), el, fontSize });
     }
     return tokens;
   }
 
+  function findExclusiveContainer(el, otherEl) {
+    if (!el || !otherEl) return null;
+    let curr = el;
+    while (curr && curr.parentElement && curr.parentElement !== document.body) {
+      if (curr.parentElement.contains(otherEl)) {
+        return curr;
+      }
+      curr = curr.parentElement;
+    }
+    return curr;
+  }
+
+  function pickScoreToken(tokenList) {
+    const numTokens = tokenList.filter(t => /^\d+$/.test(t.text));
+    if (numTokens.length === 0) return null;
+    let best = numTokens[0];
+    for (let i = 1; i < numTokens.length; i++) {
+      if (numTokens[i].fontSize > best.fontSize + 1) {
+        best = numTokens[i];
+      }
+    }
+    return best;
+  }
+
   function parseMatchState() {
-    const lines = getOriginalTokens();
+    let tokens = getOriginalTokens(true);
+
+    const isPlayerLabel = (t) => /^(球員|玩家|選手|我方|Player|You|Me)$/i.test(t);
+    const isOppLabel = (t) => /^(對手|對手方|敵方|Opponent|Opp)$/i.test(t);
+
+    let pIndices = [];
+    let oIndices = [];
+    tokens.forEach((tok, i) => {
+      if (isPlayerLabel(tok.text)) pIndices.push(i);
+      if (isOppLabel(tok.text)) oIndices.push(i);
+    });
+
+    // 若可見節點找不到標籤，退回全部節點搜尋
+    if (pIndices.length === 0 && oIndices.length === 0) {
+      tokens = getOriginalTokens(false);
+      tokens.forEach((tok, i) => {
+        if (isPlayerLabel(tok.text)) pIndices.push(i);
+        if (isOppLabel(tok.text)) oIndices.push(i);
+      });
+    }
+
+    function extractSideTokens(pIdx, oIdx) {
+      let pSlice = [];
+      let oSlice = [];
+
+      // 優先用各自獨立的 DOM 卡片容器切分（不受左右／上下順序影響，也不受分數排在名字前後影響）
+      if (pIdx !== -1 && oIdx !== -1) {
+        const pContainer = findExclusiveContainer(tokens[pIdx].el, tokens[oIdx].el);
+        const oContainer = findExclusiveContainer(tokens[oIdx].el, tokens[pIdx].el);
+        if (pContainer && oContainer && pContainer !== oContainer) {
+          const pBoxTokens = tokens.filter(t => pContainer.contains(t.el));
+          const oBoxTokens = tokens.filter(t => oContainer.contains(t.el));
+          if (pickScoreToken(pBoxTokens) && pickScoreToken(oBoxTokens)) {
+            return { pSlice: pBoxTokens, oSlice: oBoxTokens };
+          }
+        }
+      }
+
+      // 退回順序無關的文字切片（修正 oIdx < pIdx 時 slice(pIdx, oIdx) 變空陣列的問題）
+      if (pIdx !== -1) {
+        const pEnd = (oIdx !== -1 && oIdx > pIdx) ? Math.min(oIdx, pIdx + 12) : pIdx + 12;
+        pSlice = tokens.slice(pIdx, pEnd);
+        if (!pickScoreToken(pSlice)) {
+          const pStart = (oIdx !== -1 && oIdx < pIdx) ? Math.max(oIdx + 1, pIdx - 6) : Math.max(0, pIdx - 6);
+          const before = tokens.slice(pStart, pIdx + 1);
+          if (pickScoreToken(before)) pSlice = before;
+        }
+      }
+
+      if (oIdx !== -1) {
+        const oEnd = (pIdx !== -1 && pIdx > oIdx) ? Math.min(pIdx, oIdx + 12) : oIdx + 12;
+        oSlice = tokens.slice(oIdx, oEnd);
+        if (!pickScoreToken(oSlice)) {
+          const oStart = (pIdx !== -1 && pIdx < oIdx) ? Math.max(pIdx + 1, oIdx - 6) : Math.max(0, oIdx - 6);
+          const before = tokens.slice(oStart, oIdx + 1);
+          if (pickScoreToken(before)) oSlice = before;
+        }
+      }
+
+      return { pSlice, oSlice };
+    }
+
+    // 若頁面出現多組「球員／對手」（例如歷史紀錄＋主計分板），優先選分數字體最大的一組
+    let bestP = pIndices[0] ?? -1;
+    let bestO = oIndices[0] ?? -1;
+    let bestSlices = extractSideTokens(bestP, bestO);
+
+    if (pIndices.length > 0 && oIndices.length > 0 && (pIndices.length > 1 || oIndices.length > 1)) {
+      let bestRank = -1;
+      for (const pi of pIndices) {
+        for (const oi of oIndices) {
+          const slices = extractSideTokens(pi, oi);
+          const pTok = pickScoreToken(slices.pSlice);
+          const oTok = pickScoreToken(slices.oSlice);
+          const hasBoth = (pTok ? 1 : 0) + (oTok ? 1 : 0);
+          const fontSum = (pTok?.fontSize || 0) + (oTok?.fontSize || 0);
+          const rank = hasBoth * 10000 + fontSum - Math.abs(pi - oi) * 0.01;
+          if (rank > bestRank) {
+            bestRank = rank;
+            bestP = pi;
+            bestO = oi;
+            bestSlices = slices;
+          }
+        }
+      }
+    }
+
+    const { pSlice, oSlice } = bestSlices;
+    const pTexts = pSlice.map(t => t.text);
+    const oTexts = oSlice.map(t => t.text);
 
     let playerScore = 0;
     let oppScore = 0;
     let server = '';
     let serviceSide = '';
 
-    const pIdx = lines.indexOf('球員');
-    const oIdx = lines.indexOf('對手');
+    const pNumTok = pickScoreToken(pSlice);
+    if (pNumTok) playerScore = parseInt(pNumTok.text, 10);
 
-    const pSlice = pIdx !== -1 ? lines.slice(pIdx, oIdx !== -1 ? oIdx : pIdx + 12) : [];
-    const oSlice = oIdx !== -1 ? lines.slice(oIdx, oIdx + 12) : [];
+    const oNumTok = pickScoreToken(oSlice);
+    if (oNumTok) oppScore = parseInt(oNumTok.text, 10);
 
-    const pNum = pSlice.find(t => /^\d+$/.test(t));
-    if (pNum !== undefined) playerScore = parseInt(pNum, 10);
+    const isServeBadge = (t) => /^(發球|發球中|Serve|Serving)$/i.test(t);
+    const isSideBadge = (t) => /^(左|右|左區|右區|Left|Right)$/i.test(t) || t.startsWith('左區') || t.startsWith('右區');
 
-    const oNum = oSlice.find(t => /^\d+$/.test(t));
-    if (oNum !== undefined) oppScore = parseInt(oNum, 10);
-
-    const isServeBadge = (t) => t === '發球' || t === '發球中' || t === 'Serve' || t === 'Serving';
-    if (pSlice.some(isServeBadge)) {
+    if (pTexts.some(isServeBadge)) {
       server = 'player';
-    } else if (oSlice.some(isServeBadge)) {
+    } else if (oTexts.some(isServeBadge)) {
       server = 'opp';
     } else {
-      const pHasSide = pSlice.some(t => t === '左' || t === '右' || t === '左區' || t === '右區');
-      const oHasSide = oSlice.some(t => t === '左' || t === '右' || t === '左區' || t === '右區');
+      const pHasSide = pTexts.some(isSideBadge);
+      const oHasSide = oTexts.some(isSideBadge);
       if (pHasSide && !oHasSide) server = 'player';
       else if (oHasSide && !pHasSide) server = 'opp';
       else server = 'player';
     }
 
-    const activeSlice = server === 'player' ? pSlice : oSlice;
-    const sideToken = activeSlice.find(t => t === '左' || t === '右' || t.startsWith('左區') || t.startsWith('右區'));
+    const activeTexts = server === 'player' ? pTexts : oTexts;
+    const sideToken = activeTexts.find(isSideBadge);
     if (sideToken) {
-      serviceSide = sideToken.startsWith('左') ? '左' : '右';
+      serviceSide = /^(左|Left)/i.test(sideToken) ? '左' : '右';
     } else {
       const activeScore = server === 'player' ? playerScore : oppScore;
       serviceSide = activeScore % 2 === 0 ? '右' : '左';
@@ -189,7 +320,7 @@
   }
 
   function syncFromPage() {
-    if (!document.body.contains(host)) return;
+    if (!document.body.contains(host) || !isOverlayVisible) return;
 
     const { playerScore, oppScore, server, serviceSide } = parseMatchState();
 
