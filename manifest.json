@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Badminton Smash 滿版場地圖計分板",
+  "version": "1.0.0",
+  "description": "在 Badminton Smash 計分網頁疊加高對比滿版羽球場地圖與發球區指示",
+  "content_scripts": [
+    {
+      "matches": ["https://badmintonsmash.app/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
